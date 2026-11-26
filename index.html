@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sealed – private chat that burns after reading</title>
+<style>
+  :root {
+    --ink: #17202a; --surface: #212c38; --line: #33414f;
+    --text: #e8edf1; --muted: #8fa0ae;
+    --seal: #f2b84b; --burn: #e5533d; --safe: #4cc3b0;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--ink); color: var(--text);
+    font: 16px/1.5 "Avenir Next", "Segoe UI", system-ui, sans-serif;
+    display: flex; justify-content: center;
+  }
+  main { width: 100%; max-width: 560px; display: flex; flex-direction: column; height: 100%; padding: 16px; gap: 12px; }
+  h1 { font: 700 28px/1.2 Georgia, "Times New Roman", serif; margin: 0 0 4px; }
+  p { margin: 0; color: var(--muted); }
+  button, select, input {
+    font: inherit; color: var(--text); background: var(--surface);
+    border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--seal); color: #2a2008; border-color: var(--seal); font-weight: 600; }
+  button:disabled, input:disabled { opacity: .5; cursor: not-allowed; }
+  :focus-visible { outline: 2px solid var(--safe); outline-offset: 2px; }
+  .hidden { display: none !important; }
+
+  #landing { margin: auto 0; display: flex; flex-direction: column; gap: 14px; }
+  #landing ul { margin: 0; padding-left: 18px; color: var(--muted); }
+
+  #bar { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  #status { font-size: 14px; color: var(--muted); }
+  #status b { color: var(--safe); font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
+  #invite { display: flex; gap: 8px; }
+  #invite input { flex: 1; min-width: 0; font-size: 13px; }
+
+  #list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding: 4px 0; }
+  .msg { max-width: 82%; padding: 10px 14px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); }
+  .msg.mine { align-self: flex-end; }
+  .msg.theirs { align-self: flex-start; }
+  .msg small { display: block; color: var(--muted); font-size: 13px; }
+  .msg.sealed { border-left: 4px solid var(--seal); cursor: pointer; text-align: left; color: var(--text); }
+  .msg.sealed small { color: var(--seal); }
+  .msg.burned { opacity: .55; border-style: dashed; }
+  .msg .body { white-space: pre-wrap; overflow-wrap: anywhere; transition: filter .15s; }
+  .burnbar { height: 4px; background: var(--burn); border-radius: 2px; margin-top: 8px; transform-origin: left; }
+  .blurred .body { filter: blur(12px); }
+
+  #composer { display: flex; gap: 8px; }
+  #text { flex: 1; min-width: 0; }
+  @media (prefers-reduced-motion: reduce) { .burnbar { transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <section id="landing">
+    <h1>Sealed</h1>
+    <p>A private chat where messages are readable once, then burn.</p>
+    <ul>
+      <li>Messages are encrypted in your browser. The server only relays unreadable data.</li>
+      <li>No accounts and no database. Nothing is saved anywhere.</li>
+      <li>Leave the chat and everything is wiped from both screens.</li>
+    </ul>
+    <button id="create" class="primary">Create private room</button>
+    <p id="fullmsg" class="hidden">This room already has two people. Ask for a new link.</p>
+  </section>
+
+  <section id="chat" class="hidden" style="display:contents">
+    <div id="bar">
+      <span id="status">Connecting…</span>
+      <button id="leave">Leave and wipe</button>
+    </div>
+    <div id="invite">
+      <input id="link" readonly aria-label="Invite link">
+      <button id="copy">Copy link</button>
+    </div>
+    <div id="list" aria-live="polite"></div>
+    <div id="composer">
+      <input id="text" placeholder="Write a message" autocomplete="off" disabled>
+      <select id="ttl" aria-label="Seconds visible after opening">
+        <option value="5">5s</option><option value="10" selected>10s</option><option value="30">30s</option>
+      </select>
+      <button id="send" class="primary" disabled>Send</button>
+    </div>
+  </section>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = (s) => document.querySelector(s);
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const rand = (n) => b64(crypto.getRandomValues(new Uint8Array(n))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '');
+
+let socket, keyPair, myPub, aesKey = null, roomId, secret;
+const sent = new Map(); // message id -> element waiting for "opened"
+
+// Keys only ever live in memory. The private key is non-extractable.
+async function newKeys() {
+  keyPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+  myPub = await crypto.subtle.exportKey('raw', keyPair.publicKey);
+}
+
+async function deriveSession(peerRaw) {
+  const peerKey = await crypto.subtle.importKey('raw', peerRaw, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: peerKey }, keyPair.privateKey, 256);
+  const hk = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  // The room secret (from the URL #fragment, never sent to the server) is mixed in,
+  // so a server that swaps public keys cannot derive the same key.
+  aesKey = await crypto.subtle.deriveKey(
+    { name: 'HKDF', hash: 'SHA-256', salt: enc.encode(secret), info: enc.encode('sealed-chat-v1') },
+    hk, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  // Safety code: both people should see the same digits.
+  const [a, b] = [b64(myPub), b64(peerRaw)].sort();
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(a + b)));
+  return Array.from(hash.slice(0, 6), (x) => String(x % 100).padStart(2, '0')).join(' ');
+}
+
+async function encrypt(obj) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, enc.encode(JSON.stringify(obj)));
+  return { iv: b64(iv), ct: b64(ct) };
+}
+
+async function decrypt({ iv, ct }) {
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(iv) }, aesKey, unb64(ct));
+  return JSON.parse(dec.decode(pt));
+}
+
+function setStatus(html) { $('#status').innerHTML = html; }
+function setInput(on) { $('#text').disabled = $('#send').disabled = !on; }
+
+function addMsg(cls, html) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + cls;
+  el.innerHTML = html;
+  $('#list').append(el);
+  el.scrollIntoView({ block: 'end' });
+  return el;
+}
+
+function wipe() {
+  $('#list').innerHTML = '';
+  sent.clear();
+  aesKey = null;
+  setInput(false);
+}
+
+async function enter() {
+  $('#landing').classList.add('hidden');
+  $('#chat').classList.remove('hidden');
+  $('#link').value = location.href;
+  await newKeys();
+  socket = io();
+  socket.on('connect', () => socket.emit('join', roomId));
+  socket.on('full', () => {
+    socket.disconnect();
+    $('#chat').classList.add('hidden');
+    $('#landing').classList.remove('hidden');
+    $('#fullmsg').classList.remove('hidden');
+  });
+  socket.on('waiting', () => setStatus('Waiting for the other person to open the link…'));
+  socket.on('ready', () => { setStatus('Setting up encryption…'); socket.emit('pubkey', b64(myPub)); });
+  socket.on('pubkey', async (data) => {
+    const code = await deriveSession(unb64(data));
+    setStatus('Encrypted. Safety code: <b>' + code + '</b>');
+    setInput(true);
+  });
+  socket.on('msg', onMessage);
+  socket.on('opened', (d) => {
+    const el = sent.get(d && d.id);
+    if (el) { el.className = 'msg mine burned'; el.innerHTML = '<small>Opened and burned</small>'; sent.delete(d.id); }
+  });
+  socket.on('peer-left', async () => {
+    wipe();
+    await newKeys(); // fresh keys for whoever joins next
+    setStatus('The other person left. Chat wiped. Waiting for someone to rejoin…');
+  });
+}
+
+async function onMessage(data) {
+  if (!aesKey) return;
+  let m;
+  try { m = await decrypt(data); } catch { return addMsg('theirs burned', '<small>Could not decrypt this message</small>'); }
+  let text = m.t, opened = false;
+  const el = addMsg('theirs sealed', '<small>Sealed message. Tap to open (visible for ' + m.ttl + 's).</small>');
+  el.tabIndex = 0;
+  el.setAttribute('role', 'button');
+  const open = () => {
+    if (opened) return;
+    opened = true;
+    el.className = 'msg theirs';
+    el.removeAttribute('role');
+    el.innerHTML = '<div class="body"></div><div class="burnbar"></div>';
+    el.querySelector('.body').textContent = text;
+    const bar = el.querySelector('.burnbar');
+    bar.style.transition = 'transform ' + m.ttl + 's linear';
+    requestAnimationFrame(() => requestAnimationFrame(() => { bar.style.transform = 'scaleX(0)'; }));
+    socket.emit('opened', { id: data.id });
+    setTimeout(() => { text = null; el.className = 'msg theirs burned'; el.innerHTML = '<small>Burned</small>'; }, m.ttl * 1000);
+  };
+  el.addEventListener('click', open);
+  el.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); open(); } });
+}
+
+async function send() {
+  const input = $('#text'), t = input.value.trim();
+  if (!t || !aesKey) return;
+  input.value = '';
+  const id = rand(9);
+  const payload = await encrypt({ t, ttl: Number($('#ttl').value) });
+  socket.emit('msg', { id, ...payload });
+  sent.set(id, addMsg('mine sealed', '<small>Sent sealed. Waiting for it to be opened…</small>'));
+}
+
+$('#create').onclick = () => {
+  roomId = rand(12); secret = rand(16);
+  location.hash = roomId + '.' + secret;
+  enter();
+};
+$('#send').onclick = send;
+$('#text').addEventListener('keydown', (e) => { if (e.key === 'Enter') send(); });
+$('#copy').onclick = async () => { await navigator.clipboard.writeText(location.href); $('#copy').textContent = 'Copied'; setTimeout(() => ($('#copy').textContent = 'Copy link'), 1500); };
+$('#leave').onclick = () => { if (socket) socket.disconnect(); location.href = location.pathname; }; // reload clears all memory
+document.addEventListener('visibilitychange', () => document.body.classList.toggle('blurred', document.hidden));
+
+const parts = location.hash.slice(1).split('.');
+if (parts.length === 2 && parts[0] && parts[1]) { [roomId, secret] = parts; enter(); }
+</script>
+</body>
+</html>
